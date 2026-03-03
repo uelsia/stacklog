@@ -1,16 +1,59 @@
-// This is your Prisma schema file,
-// learn more about it in the docs: https://pris.ly/d/prisma-schema
-
-// Looking for ways to speed up your queries, or scale easily with your serverless or edge functions?
-// Try Prisma Accelerate: https://pris.ly/cli/accelerate-init
+// prisma/schema.prisma
 
 generator client {
-  provider = "prisma-client"
-  output   = "../lib/generated/prisma"
+  provider = "prisma-client-js"
 }
 
-// prisma/schema.prisma
 datasource db {
-  provider  = "postgresql"
+  provider     = "postgresql"
   relationMode = "prisma" 
+}
+
+// ユーザー情報
+model User {
+  id        String     @id @default(uuid())
+  steamId   String?    @unique
+  createdAt DateTime   @default(now())
+  updatedAt DateTime   @updatedAt
+  games     UserGame[]
+}
+
+// ゲームのマスターデータ（全ユーザー共通）
+model Game {
+  appId             Int        @id
+  title             String
+  imageUrl          String?
+  isEndless         Boolean    @default(false)
+  hltbMain          Int?       // 分単位
+  hltbMainExtra     Int?       // 分単位
+  hltbCompletionist Int?       // 分単位
+  hltbLastSyncedAt  DateTime?
+  createdAt         DateTime   @default(now())
+  updatedAt         DateTime   @updatedAt
+  users             UserGame[]
+}
+
+// ユーザーとゲームの中間テーブル（所持情報・プレイステータス）
+model UserGame {
+  id              String     @id @default(uuid())
+  userId          String
+  appId           Int
+  status          GameStatus @default(UNPLAYED)
+  playtimeForever Int        @default(0) // 分単位
+  lastPlayedAt    DateTime?
+  lastSyncedAt    DateTime   @default(now())
+
+  user            User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  game            Game       @relation(fields: [appId], references: [appId], onDelete: Cascade)
+
+  @@unique([userId, appId])
+  @@index([userId])
+}
+
+enum GameStatus {
+  UNPLAYED
+  PLAYING
+  BACKLOG
+  COMPLETED
+  DROPPED
 }

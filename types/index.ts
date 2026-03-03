@@ -1,4 +1,4 @@
-// HLTB APIエンドポイント向けのレスポンス型定義
+// API エンドポイント向けのレスポンス型定義
 
 /** /api/hltb の成功時データ */
 export type HltbGameData = {
@@ -16,4 +16,21 @@ export type HltbGameData = {
 /** /api/hltb のレスポンス全体 */
 export type HltbApiResponse =
   | { success: true; data: HltbGameData }
+  | { success: false; error: string }
+
+// ─── Steam API ────────────────────────────────────────────
+
+/** /api/steam/games のゲーム1件分のデータ */
+export type SteamGame = {
+  appId: number
+  name: string
+  /** Steam に記録されたプレイ時間合計（分） */
+  playtimeMinutes: number
+  /** ゲームアイコン画像 URL */
+  iconUrl: string
+}
+
+/** /api/steam/games のレスポンス全体 */
+export type SteamGamesApiResponse =
+  | { success: true; games: SteamGame[] }
   | { success: false; error: string }
