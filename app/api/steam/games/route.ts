@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from 'next/server'
+import { NextRequest, NextResponse, after } from 'next/server'
 import type { SteamGame, SteamGamesApiResponse } from '@/types/index'
 import { syncUserGames } from '@/lib/services/steamSync'
 
@@ -133,14 +133,19 @@ export async function GET(
     `for steamId: ${steamId}`
   )
 
-  // ── DB 同期（取得済みのゲームデータを渡して二重 API コールを回避）──
-  // sync の失敗はレスポンスには影響させない。
-  syncUserGames(steamId.trim(), games).then(({ synced, errors }) => {
-    console.log(
-      `[/api/steam/games] DB sync complete: synced=${synced}, errors=${errors}`
-    )
-  }).catch((err) => {
-    console.error('[/api/steam/games] DB sync failed unexpectedly:', err)
+  // ── DB 同期（after() でレスポンス送信後に実行）─────────────────
+  // after() はレスポンスが返った後も処理の完了まで関数の生存を保証する。
+  // Vercel 等のサーバーレス環境でも確実に実行される（素の fire-and-forget と異なる）。
+  // 同期失敗は API レスポンスに影響しない。
+  after(async () => {
+    try {
+      const { synced, errors } = await syncUserGames(steamId.trim(), games)
+      console.log(
+        `[/api/steam/games] DB sync complete: synced=${synced}, errors=${errors}`
+      )
+    } catch (err) {
+      console.error('[/api/steam/games] DB sync failed unexpectedly:', err)
+    }
   })
 
   return NextResponse.json({ success: true, games })

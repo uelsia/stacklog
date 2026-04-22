@@ -22,7 +22,8 @@ model User {
 model Game {
   appId             Int        @id
   title             String
-  imageUrl          String?
+  imageUrl          String?    // CDN ヘッダー画像 (460×215)
+  iconUrl           String?    // Steam アイコン画像（全アイテムに存在する確実なフォールバック）
   isEndless         Boolean    @default(false)
   hltbMain          Int?       // 分単位
   hltbMainExtra     Int?       // 分単位

@@ -1,4 +1,5 @@
 import { prisma } from '@/lib/prisma'
+import { batchFetchStoreImages, chunkArray } from '@/lib/steam-store'
 import type { SteamGame } from '@/types/index'
 
 export type SyncResult = {
@@ -7,28 +8,75 @@ export type SyncResult = {
   errors: number
 }
 
+const CHUNK_SIZE = 30
+
+/**
+ * 1件のゲームについて Game → UserGame の順で upsert する。
+ * storeImageUrl が渡された場合はそれを使い、なければ CDN URL（旧形式）にフォールバック。
+ */
+async function upsertSingleGame(
+  userId: string,
+  game: SteamGame,
+  storeImageUrl: string | null
+): Promise<void> {
+  // Store API が返す URL を優先（新形式ハッシュ付き URL に対応）。
+  // 見つからなかった場合は旧形式 CDN URL を試みる（削除済みアプリ等は後で iconUrl で対処）。
+  const imageUrl =
+    storeImageUrl ??
+    `https://cdn.akamai.steamstatic.com/steam/apps/${game.appId}/header.jpg`
+
+  // Game マスタ: hltb 系フィールドは update に含めない（HLTB 側で管理）
+  await prisma.game.upsert({
+    where: { appId: game.appId },
+    update: {
+      title: game.name,
+      imageUrl,
+      iconUrl: game.iconUrl || null,
+    },
+    create: {
+      appId: game.appId,
+      title: game.name,
+      imageUrl,
+      iconUrl: game.iconUrl || null,
+    },
+  })
+
+  // UserGame: 既存なら playtimeForever / lastSyncedAt のみ更新
+  await prisma.userGame.upsert({
+    where: {
+      userId_appId: { userId, appId: game.appId },
+    },
+    update: {
+      playtimeForever: game.playtimeMinutes,
+      lastSyncedAt: new Date(),
+    },
+    create: {
+      userId,
+      appId: game.appId,
+      playtimeForever: game.playtimeMinutes,
+    },
+  })
+}
+
 /**
  * Steam API から取得したゲームリストを DB に同期する。
  *
- * 処理の流れ:
- *  1. steamId で User を検索し、なければ新規作成（upsert）
- *  2. 各ゲームについて Game テーブルをマスター upsert
- *  3. 各ゲームについて UserGame テーブルをプレイ時間込みで upsert
- *
- * @param steamId - Steam の 17 桁 ID（User テーブルの steamId と対応）
- * @param games   - route.ts が Steam API から取得済みの SteamGame 配列
- *                  （二重 API コールを避けるため route 側から受け取る）
- * @returns 同期に成功したゲーム数とエラー件数
+ * パフォーマンス設計:
+ *  - 同期開始前に Steam Store API (appdetails) をバッチ呼び出しして
+ *    全ゲームの正確な header_image URL を取得する。
+ *    → 新形式（hash 付き）CDN URL が必要なゲームも正しく保存できる。
+ *  - DB upsert は CHUNK_SIZE 件ずつ Promise.allSettled で並列実行。
  */
 export async function syncUserGames(
   steamId: string,
   games: SteamGame[]
 ): Promise<SyncResult> {
-  console.log(`[steamSync] Starting sync: steamId=${steamId}, games=${games.length}`)
+  console.log(`[steamSync] Start: steamId=${steamId}, games=${games.length}`)
 
-  // ── Step 1: User を find-or-create ──────────────────────────
-  // steamId が一致する User が存在すれば何も更新せず返す。
-  // 存在しなければ uuid を自動生成して新規作成する。
+  // ── Step 1: Store API から正確な画像 URL をバッチ取得 ────────────
+  const storeImages = await batchFetchStoreImages(games.map((g) => g.appId))
+
+  // ── Step 2: User を find-or-create ─────────────────────────────
   const user = await prisma.user.upsert({
     where: { steamId },
     update: {},
@@ -38,62 +86,38 @@ export async function syncUserGames(
   const userId = user.id
   console.log(`[steamSync] User resolved: userId=${userId}`)
 
-  // ── Step 2 & 3: ゲームを順次 upsert ─────────────────────────
-  // 大量ゲームを一気に transaction に詰めるとタイムアウトするため、
-  // ゲームごとに個別 try-catch しつつ順次処理する。
+  // ── Step 3: チャンク並列 upsert ─────────────────────────────────
+  const chunks = chunkArray(games, CHUNK_SIZE)
   let synced = 0
   let errors = 0
 
-  for (const game of games) {
-    try {
-      // Step 2: Game テーブル（マスター）
-      // appId が既存なら title / imageUrl だけ更新。
-      // HLTB 由来フィールド（hltbMain 等）は上書きしない。
-      await prisma.game.upsert({
-        where: { appId: game.appId },
-        update: {
-          title: game.name,
-          imageUrl: game.iconUrl,
-        },
-        create: {
-          appId: game.appId,
-          title: game.name,
-          imageUrl: game.iconUrl,
-        },
-      })
+  for (let ci = 0; ci < chunks.length; ci++) {
+    const chunk = chunks[ci]
+    console.log(
+      `[steamSync] Chunk ${ci + 1}/${chunks.length}: processing ${chunk.length} games`
+    )
 
-      // Step 3: UserGame テーブル（ユーザー所持情報）
-      // [userId, appId] の複合ユニークキーで検索。
-      // 既存なら playtimeForever と lastSyncedAt だけ更新し、
-      // ユーザーが手動で設定した status / lastPlayedAt は保持する。
-      await prisma.userGame.upsert({
-        where: {
-          userId_appId: { userId, appId: game.appId },
-        },
-        update: {
-          playtimeForever: game.playtimeMinutes,
-          lastSyncedAt: new Date(),
-        },
-        create: {
-          userId,
-          appId: game.appId,
-          playtimeForever: game.playtimeMinutes,
-          // status は schema のデフォルト値 UNPLAYED が適用される
-        },
-      })
-
-      synced++
-    } catch (err) {
-      console.error(
-        `[steamSync] Failed to sync appId=${game.appId} ("${game.name}"):`,
-        err
+    const results = await Promise.allSettled(
+      chunk.map((game) =>
+        upsertSingleGame(userId, game, storeImages.get(game.appId) ?? null)
       )
-      errors++
-    }
+    )
+
+    results.forEach((result, idx) => {
+      if (result.status === 'fulfilled') {
+        synced++
+      } else {
+        errors++
+        const game = chunk[idx]
+        console.error(
+          `[steamSync] Failed: appId=${game.appId} ("${game.name}") — ${result.reason}`
+        )
+      }
+    })
   }
 
   console.log(
-    `[steamSync] Done: userId=${userId}, synced=${synced}, errors=${errors}`
+    `[steamSync] Done: userId=${userId}, synced=${synced}, errors=${errors}, chunks=${chunks.length}`
   )
   return { userId, synced, errors }
 }

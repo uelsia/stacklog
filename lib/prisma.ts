@@ -12,10 +12,18 @@ import { PrismaPg } from '@prisma/adapter-pg'
 const globalForPrisma = globalThis as unknown as { prisma: PrismaClient }
 
 function createPrismaClient(): PrismaClient {
-  const connectionString = process.env.DATABASE_URL
-  if (!connectionString) {
+  const raw = process.env.DATABASE_URL
+  if (!raw) {
     throw new Error('[prisma] DATABASE_URL is not set')
   }
+
+  // `?pgbouncer=true` は旧来の Prisma エンジン向けフラグ。
+  // @prisma/adapter-pg は pg ドライバを直接使うため不要であり、
+  // pgBouncer に未知のスタートアップパラメータとして渡ると接続が不安定になる。
+  const connectionString = raw.replace(/[?&]pgbouncer=true/i, (m) =>
+    m.startsWith('?') ? '' : '?',
+  ).replace(/\?$/, '')
+
   const adapter = new PrismaPg({ connectionString })
   return new PrismaClient({
     adapter,
